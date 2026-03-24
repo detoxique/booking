@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: database
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 10
+    ports:
+      - "5432:5432"
+    networks:
+      - backend
+
+  migrate:
+    build:
+      context: ./
+      dockerfile: Dockerfile
+    environment:
+      ENV: dev
+      DB: database
+      DB_USER: postgres
+      DB_PASSWORD: password
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["./migrator"]
+    networks:
+      - backend
+
+  booking:
+    build:
+      context: ./
+      dockerfile: Dockerfile
+    environment:
+      DB: database
+      DB_USER: postgres
+      DB_PASSWORD: password
+    depends_on:
+      - migrate
+    ports:
+      - "8080:8080"
+    networks:
+      - backend
+
+networks:
+  backend:

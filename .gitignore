@@ -25,3 +25,6 @@ vendor/
 .vscode/
 
 .DS_Store
+
+# Local config
+config/local.yaml

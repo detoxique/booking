@@ -1,0 +1,1 @@
+ALTER TABLE slots ADD CONSTRAINT slots_unique UNIQUE (room_id, time_from);

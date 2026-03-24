@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS slots(
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    room_id UUID NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+
+    time_from TIMESTAMPTZ NOT NULL,
+    time_to TIMESTAMPTZ NOT NULL
+);
