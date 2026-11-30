@@ -70,6 +70,8 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 			&request.Schedule,
 		)
 		if err != nil {
+			_, line, fname := tracer.Trace()
+			
 			if errors.Is(err, service.ErrScheduleExists) {
 				api.ErrorJSON(w, api.CodeInvalidRequest, "schedule already exists", http.StatusConflict)
 				return
@@ -80,7 +82,7 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 				api.ErrorJSON(w, api.CodeInvalidRequest, "room not found", http.StatusNotFound)
 				return
 			}
-			_, line, fname := tracer.Trace()
+			
 			log.Error("failed to create room", "func", fname, "line", line, "err", err)
 			api.ErrorJSON(w, api.CodeInternal, "internal error", http.StatusInternalServerError)
 			return
