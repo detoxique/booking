@@ -11,4 +11,6 @@ var (
 	ErrBusySlot           = errors.New("slot already used")
 	ErrUserNotOwnBooking  = errors.New("user trying cancel someaone else's booking")
 	ErrInvalidBooking     = errors.New("invalid booking")
+	ErrForbidden          = errors.New("room access denied")
+	ErrPastSlot           = errors.New("slot is in the past")
 )

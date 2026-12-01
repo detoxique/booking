@@ -28,7 +28,7 @@ type UserService interface {
 type Request struct {
 	Email    string `json:"email" validate:"required,email"`
 	Password string `json:"password"`
-	Role     string `json:"role" validate:"required,oneof=admin user"`
+	Role     string `json:"role" validate:"required,eq=user"`
 }
 
 type Response struct {

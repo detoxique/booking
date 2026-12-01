@@ -17,9 +17,7 @@ import (
 	"github.com/go-playground/validator"
 )
 
-type Request struct {
-	Schedule model.Schedule `json:"schedule" validate:"required"`
-}
+type Request = model.Schedule
 
 type Response struct {
 	Schedule model.Schedule `json:"schedule"`
@@ -32,7 +30,7 @@ type BookingService interface {
 	) error
 }
 
-func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
+func New(log *slog.Logger, bookingService BookingService, generateSlots ...func(context.Context) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		roomId := chi.URLParam(r, "roomid")
 
@@ -63,15 +61,15 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 			return
 		}
 
-		request.Schedule.RoomId = roomId
+		request.RoomId = roomId
 
 		err = bookingService.CreateSchedule(
 			r.Context(),
-			&request.Schedule,
+			&request,
 		)
 		if err != nil {
 			_, line, fname := tracer.Trace()
-			
+
 			if errors.Is(err, service.ErrScheduleExists) {
 				api.ErrorJSON(w, api.CodeInvalidRequest, "schedule already exists", http.StatusConflict)
 				return
@@ -82,10 +80,15 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 				api.ErrorJSON(w, api.CodeInvalidRequest, "room not found", http.StatusNotFound)
 				return
 			}
-			
+
 			log.Error("failed to create room", "func", fname, "line", line, "err", err)
 			api.ErrorJSON(w, api.CodeInternal, "internal error", http.StatusInternalServerError)
 			return
+		}
+		if len(generateSlots) > 0 {
+			if err := generateSlots[0](r.Context()); err != nil {
+				log.Error("failed to generate slots after schedule creation", "err", err)
+			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -93,9 +96,9 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 		json.NewEncoder(w).Encode(Response{
 			Schedule: model.Schedule{
 				RoomId:     roomId,
-				DaysOfWeek: request.Schedule.DaysOfWeek,
-				StartTime:  request.Schedule.StartTime,
-				EndTime:    request.Schedule.EndTime,
+				DaysOfWeek: request.DaysOfWeek,
+				StartTime:  request.StartTime,
+				EndTime:    request.EndTime,
 			},
 		})
 	}

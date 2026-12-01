@@ -159,6 +159,10 @@ func (s *BookingService) CreateBooking(
 			return "", time.Time{}, fmt.Errorf("%s: %w", fname, service.ErrInvalidSlot)
 		} else if errors.Is(err, storage.ErrSlotAlreadyBooked) {
 			return "", time.Time{}, fmt.Errorf("%s: %w", fname, service.ErrBusySlot)
+		} else if errors.Is(err, storage.ErrForbidden) {
+			return "", time.Time{}, fmt.Errorf("%s: %w", fname, service.ErrForbidden)
+		} else if errors.Is(err, storage.ErrPastSlot) {
+			return "", time.Time{}, fmt.Errorf("%s: %w", fname, service.ErrPastSlot)
 		}
 		s.log.Error("failed to get rooms list", "func", fname, "line", line, "err", err)
 		return "", time.Time{}, fmt.Errorf("%s: %w", fname, err)

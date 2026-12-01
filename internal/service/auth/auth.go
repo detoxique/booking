@@ -114,7 +114,11 @@ func (s *UserService) DummyLogin(
 	ctx context.Context,
 	role string,
 ) (token string, err error) {
-	token, err = s.jwtManager.Generate("6fadfe4a-1cd6-42c8-9069-d7f7596df4db", role)
+	uid := "6fadfe4a-1cd6-42c8-9069-d7f7596df4db"
+	if role == "admin" {
+		uid = "3d8215c0-973f-47a1-ae8e-f82977a08a2b"
+	}
+	token, err = s.jwtManager.Generate(uid, role)
 	if err != nil {
 		_, line, fname := tracer.Trace()
 		s.log.Error("failed to generate token", "func", fname, "line", line, "err", err)

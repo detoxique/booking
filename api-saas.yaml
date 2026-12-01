@@ -1,0 +1,430 @@
+openapi: 3.0.3
+info:
+  title: Meetspace SaaS API
+  version: 2.0.0
+  description: |
+    API для нескольких коворкингов. Все маршруты с coworkingId проверяют членство
+    пользователя из JWT и ограничивают данные выбранной организацией. Время UTC.
+servers:
+  - url: http://localhost:8080
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    coworkingId:
+      name: coworkingId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    roomid:
+      name: roomid
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    bookingId:
+      name: bookingId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    userId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    idempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, maxLength: 128 }
+  schemas:
+    Coworking:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        address: { type: string }
+        plan: { type: string, enum: [trial, starter, pro] }
+        role: { type: string, enum: [owner, admin, member] }
+    Room:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        capacity: { type: integer }
+        priceKopecks: { type: integer }
+        restricted: { type: boolean }
+    Booking:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        slotId: { type: string, format: uuid }
+        roomId: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        status: { type: string, enum: [pending_payment, active, cancelled, expired] }
+        paymentExpiresAt: { type: string, format: date-time }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        priceKopecks: { type: integer, description: Цена слота на момент создания брони }
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+security:
+  - bearerAuth: []
+paths:
+  /api/auth/register:
+    post:
+      summary: Зарегистрировать пользователя с ролью user
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, role]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+                role: { type: string, enum: [user] }
+      responses:
+        '201': { description: Пользователь создан }
+  /api/auth/login:
+    post:
+      summary: Войти по email и паролю; возвращает JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200': { description: JWT в поле token }
+  /api/auth/demo:
+    post:
+      summary: Демо-токен owner или member
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [admin, user] }
+      responses:
+        '200': { description: JWT в поле token }
+  /api/coworkings:
+    get:
+      summary: Список коворкингов пользователя с ролью в каждом
+      responses:
+        '200': { description: Массив coworkings }
+    post:
+      summary: Создать коворкинг на пробном тарифе; автор становится owner
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                address: { type: string }
+      responses:
+        '201': { description: Созданный coworking }
+  /api/invitations/accept:
+    post:
+      summary: Принять одноразовое приглашение
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200': { description: coworkingId принятого приглашения }
+        '409': { description: Приглашение истекло или использовано }
+  /api/coworkings/{coworkingId}/dashboard:
+    get:
+      summary: Показатели пространства; owner и admin
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      responses:
+        '200': { description: Количество комнат, участников, активных броней и сумма успешных оплат броней }
+  /api/coworkings/{coworkingId}/calendar:
+    get:
+      summary: Календарь всех слотов организации со статусом free, held или booked; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - name: date
+          in: query
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        '200': { description: Массив slots с roomId, roomName, startsAt, endsAt и status }
+  /api/coworkings/{coworkingId}/members:
+    get:
+      summary: Список участников; owner и admin
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      responses:
+        '200': { description: Массив members }
+  /api/coworkings/{coworkingId}/invitations:
+    get:
+      summary: История приглашений; owner и admin
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      responses:
+        '200': { description: Массив invitations }
+    post:
+      summary: Создать приглашение на 7 дней; admin приглашает member, owner также admin
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [admin, member] }
+      responses:
+        '201': { description: Приглашение и одноразово раскрываемый token }
+  /api/coworkings/{coworkingId}/subscription/pay:
+    post:
+      summary: Моковая оплата тарифа; только owner
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/idempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan, outcome]
+              properties:
+                plan: { type: string, enum: [starter, pro] }
+                outcome: { type: string, enum: [success, fail] }
+      responses:
+        '200': { description: Результат тестовой оплаты; успешная сменяет тариф }
+  /api/coworkings/{coworkingId}/subscription/payments:
+    get:
+      summary: История моковых оплат тарифа; только owner
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      responses:
+        '200': { description: Массив payments }
+  /api/coworkings/{coworkingId}/rooms/list:
+    get:
+      summary: Комнаты выбранного коворкинга
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      responses:
+        '200': { description: Массив rooms }
+  /api/coworkings/{coworkingId}/rooms/create:
+    post:
+      summary: Создать комнату с учётом лимита тарифа; owner и admin
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                capacity: { type: integer }
+      responses:
+        '201': { description: Комната создана }
+        '403': { description: Нет роли или превышен лимит тарифа }
+  /api/coworkings/{coworkingId}/rooms/{roomid}/price:
+    put:
+      summary: Цена получасового слота в копейках; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [priceKopecks]
+              properties:
+                priceKopecks: { type: integer, minimum: 100, maximum: 10000000 }
+      responses:
+        '200': { description: Цена обновлена }
+  /api/coworkings/{coworkingId}/rooms/{roomid}/schedule/create:
+    post:
+      summary: Однократно создать расписание; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [daysOfWeek, startTime, endTime]
+              properties:
+                daysOfWeek: { type: array, items: { type: integer, minimum: 1, maximum: 7 } }
+                startTime: { type: string, example: '09:00' }
+                endTime: { type: string, example: '18:00' }
+      responses:
+        '201': { description: Расписание сохранено и слоты сформированы }
+  /api/coworkings/{coworkingId}/rooms/{roomid}/slots/list:
+    get:
+      summary: Свободные слоты комнаты в указанную дату
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+        - name: date
+          in: query
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        '200': { description: Массив slots }
+  /api/coworkings/{coworkingId}/rooms/{roomid}/access-policy:
+    put:
+      summary: Сделать комнату общей или закрытой; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [restricted]
+              properties:
+                restricted: { type: boolean }
+      responses:
+        '200': { description: Политика сохранена }
+  /api/coworkings/{coworkingId}/rooms/{roomid}/access:
+    get:
+      summary: Политика и список пользователей с разрешением; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+      responses:
+        '200': { description: restricted и userIds }
+  /api/coworkings/{coworkingId}/rooms/{roomid}/access/{userId}:
+    put:
+      summary: Выдать доступ; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+        - $ref: '#/components/parameters/userId'
+      responses:
+        '200': { description: Доступ выдан }
+    delete:
+      summary: Отозвать доступ; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/roomid'
+        - $ref: '#/components/parameters/userId'
+      responses:
+        '200': { description: Доступ отозван }
+  /api/coworkings/{coworkingId}/bookings/create:
+    post:
+      summary: Удержать слот на 15 минут; только member
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slotId]
+              properties:
+                slotId: { type: string, format: uuid }
+      responses:
+        '201': { description: Бронь pending_payment }
+  /api/coworkings/{coworkingId}/bookings/my:
+    get:
+      summary: Будущие брони текущего участника
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      responses:
+        '200': { description: Массив bookings }
+  /api/coworkings/{coworkingId}/bookings/list:
+    get:
+      summary: Все брони коворкинга; owner и admin
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200': { description: Брони и пагинация }
+  /api/coworkings/{coworkingId}/bookings/{bookingId}/pay:
+    post:
+      summary: Моковая оплата брони; только владелец брони
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/bookingId'
+        - $ref: '#/components/parameters/idempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              properties:
+                outcome: { type: string, enum: [success, fail] }
+      responses:
+        '200': { description: Результат тестового платежа }
+  /api/coworkings/{coworkingId}/bookings/{bookingId}/qr:
+    post:
+      summary: Выпустить QR-пропуск для оплаченной брони
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/bookingId'
+      responses:
+        '200': { description: Строка qrPayload для кодирования в QR }
+  /api/coworkings/{coworkingId}/bookings/{bookingId}/cancel:
+    post:
+      summary: Отменить свою бронь
+      parameters:
+        - $ref: '#/components/parameters/coworkingId'
+        - $ref: '#/components/parameters/bookingId'
+      responses:
+        '200': { description: Актуальное состояние брони }
+  /api/coworkings/{coworkingId}/access/verify:
+    post:
+      summary: Проверить QR-пропуск; owner и admin
+      parameters: [{ $ref: '#/components/parameters/coworkingId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [qrPayload]
+              properties:
+                qrPayload: { type: string }
+                simulateArrival: { type: boolean, default: false, description: Только для лабораторной демонстрации; пропускает проверку времени }
+      responses:
+        '200': { description: Доступ разрешён; поле simulated показывает режим демонстрации }
+        '403': { description: Вне временного окна или права отозваны }
+        '404': { description: Код не найден в выбранном коворкинге }

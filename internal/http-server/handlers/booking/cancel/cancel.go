@@ -65,11 +65,15 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(Response{
 			Booking: model.Booking{
-				ID:        bookingID,
-				SlotID:    booking.SlotID,
-				UserID:    claims.UID,
-				CreatedAt: booking.CreatedAt,
-				Status:    "cancelled",
+				ID:           bookingID,
+				SlotID:       booking.SlotID,
+				UserID:       claims.UID,
+				CreatedAt:    booking.CreatedAt,
+				Status:       booking.Status,
+				RoomID:       booking.RoomID,
+				StartsAt:     booking.StartsAt,
+				EndsAt:       booking.EndsAt,
+				PriceKopecks: booking.PriceKopecks,
 			},
 		})
 	}

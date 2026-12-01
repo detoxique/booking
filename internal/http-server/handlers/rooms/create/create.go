@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"time"
 
+	"errors"
 	"github.com/avito-internships/test-backend-1-detoxique/service/internal/domain/model"
 	"github.com/avito-internships/test-backend-1-detoxique/service/internal/http-server/handlers"
 	middleware "github.com/avito-internships/test-backend-1-detoxique/service/internal/http-server/middleware/auth"
 	"github.com/avito-internships/test-backend-1-detoxique/service/internal/lib/api"
 	"github.com/avito-internships/test-backend-1-detoxique/service/internal/lib/tracer"
+	"github.com/avito-internships/test-backend-1-detoxique/service/internal/storage"
 	"github.com/go-playground/validator"
 )
 
@@ -75,6 +77,10 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 			request.Capacity,
 		)
 		if err != nil {
+			if errors.Is(err, storage.ErrPlanLimit) {
+				api.ErrorJSON(w, api.CodeForbidden, "room limit for current plan", http.StatusForbidden)
+				return
+			}
 			_, line, fname := tracer.Trace()
 			log.Error("failed to create room", "func", fname, "line", line, "err", err)
 			api.ErrorJSON(w, api.CodeInternal, "internal error", http.StatusInternalServerError)
@@ -85,11 +91,12 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(Response{
 			Room: model.Room{
-				ID:          id,
-				Name:        request.Name,
-				Description: request.Description,
-				Capacity:    request.Capacity,
-				CreatedAt:   createdAt.String(),
+				ID:           id,
+				Name:         request.Name,
+				Description:  request.Description,
+				Capacity:     request.Capacity,
+				CreatedAt:    createdAt.UTC().Format(time.RFC3339),
+				PriceKopecks: 100000,
 			},
 		})
 	}

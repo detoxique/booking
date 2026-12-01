@@ -100,10 +100,8 @@ func TestE2E_CreateRoomScheduleBooking(t *testing.T) {
 
 	// 3. Создаём расписание
 	schedulePayload := map[string]interface{}{
-		"roomId":     roomID,
-		"daysOfWeek": []int{1, 2, 3, 4, 5},
-		"startTime":  "09:00",
-		"endTime":    "17:00",
+		"roomId": roomID, "daysOfWeek": []int{1, 2, 3, 4, 5},
+		"startTime": "09:00", "endTime": "17:00",
 	}
 	scheduleBody, _ := json.Marshal(schedulePayload)
 	req, _ = http.NewRequest("POST", fmt.Sprintf("%s/rooms/%s/schedule/create", apiBase, roomID), bytes.NewReader(scheduleBody))
@@ -120,13 +118,15 @@ func TestE2E_CreateRoomScheduleBooking(t *testing.T) {
 		t.Fatalf("expected 201 for schedule, got %d", resp.StatusCode)
 	}
 
-	time.Sleep(time.Second * 40)
-
 	// 4. Получаем токен user
 	userToken := getToken(t, "user")
 
 	// 5. Получаем доступные слоты на завтра
-	date := time.Now().Add(12 * time.Hour).Format("2006-01-02")
+	day := time.Now().UTC().AddDate(0, 0, 1)
+	for day.Weekday() == time.Saturday || day.Weekday() == time.Sunday {
+		day = day.AddDate(0, 0, 1)
+	}
+	date := day.Format("2006-01-02")
 	req, _ = http.NewRequest("GET", fmt.Sprintf("%s/rooms/%s/slots/list?date=%s", apiBase, roomID, date), nil)
 	req.Header.Set("Authorization", "Bearer "+userToken)
 
@@ -151,6 +151,17 @@ func TestE2E_CreateRoomScheduleBooking(t *testing.T) {
 	}
 
 	slotID := slotsResp.Slots[0].ID
+	policyBody := bytes.NewBufferString(`{"restricted":true}`)
+	req, _ = http.NewRequest("PUT", fmt.Sprintf("%s/rooms/%s/access-policy", apiBase, roomID), policyBody)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to restrict room: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for policy, got %d", resp.StatusCode)
+	}
 
 	// 6. Создаём бронь
 	bookingPayload := map[string]interface{}{
@@ -168,6 +179,27 @@ func TestE2E_CreateRoomScheduleBooking(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 before room grant, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	req, _ = http.NewRequest("PUT", fmt.Sprintf("%s/rooms/%s/access/%s", apiBase, roomID, "6fadfe4a-1cd6-42c8-9069-d7f7596df4db"), nil)
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to grant room: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for grant, got %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("POST", apiBase+"/bookings/create", bytes.NewReader(bookingBody))
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to create granted booking: %v", err)
+	}
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 for booking, got %d", resp.StatusCode)
 	}
@@ -180,4 +212,95 @@ func TestE2E_CreateRoomScheduleBooking(t *testing.T) {
 	}
 
 	t.Logf("Booking created successfully: %+v", bookingResp.Booking)
+	if bookingResp.Booking.Status != "pending_payment" {
+		t.Fatalf("expected payment hold, got %s", bookingResp.Booking.Status)
+	}
+	payBody := bytes.NewBufferString(`{"outcome":"success"}`)
+	req, _ = http.NewRequest("POST", fmt.Sprintf("%s/bookings/%s/pay", apiBase, bookingResp.Booking.ID), payBody)
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	req.Header.Set("Idempotency-Key", bookingResp.Booking.ID)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to pay: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for payment, got %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("POST", fmt.Sprintf("%s/bookings/%s/qr", apiBase, bookingResp.Booking.ID), nil)
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to issue QR: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for QR, got %d", resp.StatusCode)
+	}
+	var qrResp struct {
+		QRPayload string `json:"qrPayload"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&qrResp); err != nil {
+		t.Fatalf("decode QR: %v", err)
+	}
+	req, _ = http.NewRequest("POST", fmt.Sprintf("%s/bookings/%s/cancel", apiBase, bookingResp.Booking.ID), nil)
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to cancel: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for cancellation, got %d", resp.StatusCode)
+	}
+	verifyBody, _ := json.Marshal(qrResp)
+	req, _ = http.NewRequest("POST", apiBase+"/access/verify", bytes.NewReader(verifyBody))
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to verify revoked QR: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected revoked QR to return 404, got %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("POST", apiBase+"/bookings/create", bytes.NewReader(bookingBody))
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to rebook cancelled slot: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 after cancellation, got %d", resp.StatusCode)
+	}
+	var second struct {
+		Booking Booking `json:"booking"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&second); err != nil {
+		t.Fatalf("decode second booking: %v", err)
+	}
+	req, _ = http.NewRequest("POST", fmt.Sprintf("%s/bookings/%s/pay", apiBase, second.Booking.ID), bytes.NewBufferString(`{"outcome":"fail"}`))
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	req.Header.Set("Idempotency-Key", second.Booking.ID)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed mock decline: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for declined payment, got %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("POST", apiBase+"/bookings/create", bytes.NewReader(bookingBody))
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to rebook declined slot: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 after declined payment, got %d", resp.StatusCode)
+	}
 }

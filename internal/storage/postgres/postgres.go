@@ -127,12 +127,30 @@ func (s *Storage) CreateRoom(
 			_ = tx.Rollback(ctx)
 		}
 	}()
+	var plan string
+	if err = tx.QueryRow(ctx, `SELECT plan FROM coworkings WHERE id = $1 FOR UPDATE`, coworkingID(ctx)).Scan(&plan); err != nil {
+		return "", time.Time{}, err
+	}
+	var count int
+	if err = tx.QueryRow(ctx, `SELECT COUNT(*) FROM rooms WHERE coworking_id = $1`, coworkingID(ctx)).Scan(&count); err != nil {
+		return "", time.Time{}, err
+	}
+	limit := 2
+	if plan == "starter" {
+		limit = 10
+	}
+	if plan == "pro" {
+		limit = 50
+	}
+	if count >= limit {
+		return "", time.Time{}, storage.ErrPlanLimit
+	}
 
 	err = tx.QueryRow(ctx,
-		`INSERT INTO rooms (name, description, capacity)
-	VALUES ($1, $2, $3)
+		`INSERT INTO rooms (name, description, capacity, coworking_id)
+	VALUES ($1, $2, $3, $4)
 	RETURNING id, created_at`,
-		name, description, capacity).Scan(&id, &createdAt)
+		name, description, capacity, coworkingID(ctx)).Scan(&id, &createdAt)
 	if err != nil {
 		_, line, fname := tracer.Trace()
 		return "", time.Time{}, fmt.Errorf("%s: %d: %w", fname, line, err)
@@ -198,7 +216,7 @@ func (s *Storage) RoomsData(
 	}()
 
 	rows, err := tx.Query(ctx,
-		`SELECT id, name, description, capacity, created_at FROM rooms`)
+		`SELECT id, name, description, capacity, created_at, price_kopecks, restricted FROM rooms WHERE coworking_id = $1`, coworkingID(ctx))
 	if err != nil {
 		_, line, fname := tracer.Trace()
 		return nil, fmt.Errorf("%s: %d: %w", fname, line, err)
@@ -218,6 +236,8 @@ func (s *Storage) RoomsData(
 			&description,
 			&capacity,
 			&createdAt,
+			&room.PriceKopecks,
+			&room.Restricted,
 		); err != nil {
 			return nil, fmt.Errorf("%s: %d: %w", fname, line, err)
 		}
@@ -228,7 +248,7 @@ func (s *Storage) RoomsData(
 		if capacity.Valid {
 			room.Capacity = int(capacity.Int32)
 		}
-		room.CreatedAt = createdAt.String()
+		room.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 
 		rooms = append(rooms, &room)
 	}
@@ -260,11 +280,12 @@ func (s *Storage) CreateSchedule(
 	for _, day := range schedule.DaysOfWeek {
 		_, err = tx.Exec(ctx,
 			`INSERT INTO schedule (room_id, day_of_week, start_time, end_time)
-	 		VALUES ($1, $2, $3, $4)`,
+			SELECT id, $2, $3, $4 FROM rooms WHERE id = $1 AND coworking_id = $5`,
 			schedule.RoomId,
 			day,
 			schedule.StartTime,
 			schedule.EndTime,
+			coworkingID(ctx),
 		)
 		if err != nil {
 			var pgErr *pgconn.PgError
@@ -293,8 +314,8 @@ func (s *Storage) IsScheduleExists(
 ) (bool, error) {
 	var exists bool
 	err := s.pool.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM rooms WHERE id = $1)`,
-		roomId,
+		`SELECT EXISTS(SELECT 1 FROM rooms WHERE id = $1 AND coworking_id = $2)`,
+		roomId, coworkingID(ctx),
 	).Scan(&exists)
 	if err != nil {
 		_, line, fname := tracer.Trace()
@@ -405,8 +426,8 @@ func (s *Storage) SlotsData(
 ) ([]*model.Slot, error) {
 	var exists bool
 	err := s.pool.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM rooms WHERE id = $1)`,
-		roomID,
+		`SELECT EXISTS(SELECT 1 FROM rooms WHERE id = $1 AND coworking_id = $2)`,
+		roomID, coworkingID(ctx),
 	).Scan(&exists)
 	if err != nil {
 		_, line, fname := tracer.Trace()
@@ -419,7 +440,7 @@ func (s *Storage) SlotsData(
 	rows, err := s.pool.Query(ctx,
 		`SELECT s.id, s.room_id, s.time_from, s.time_to
          FROM slots s
-         LEFT JOIN bookings b ON s.id = b.slot_id AND b.status = 'active'
+         LEFT JOIN bookings b ON s.id = b.slot_id AND (b.status = 'active' OR (b.status = 'pending_payment' AND b.payment_expires_at > NOW()))
          WHERE s.room_id = $1
            AND s.time_from::date = $2
            AND b.id IS NULL`,
@@ -469,11 +490,11 @@ func (s *Storage) CreateBooking(
 
 	var timeFrom, timeTo time.Time
 	err = tx.QueryRow(ctx,
-		`SELECT time_from, time_to FROM slots WHERE id = $1`,
-		slotId,
+		`SELECT s.time_from, s.time_to FROM slots s JOIN rooms r ON r.id = s.room_id WHERE s.id = $1 AND r.coworking_id = $2 FOR UPDATE OF s`,
+		slotId, coworkingID(ctx),
 	).Scan(&timeFrom, &timeTo)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return "", time.Time{}, storage.ErrSlotNotExists
 		}
 		_, line, fname := tracer.Trace()
@@ -481,13 +502,28 @@ func (s *Storage) CreateBooking(
 	}
 
 	now := time.Now().UTC()
-	if timeTo.Before(now) {
-		return "", time.Time{}, fmt.Errorf("slot %s is in the past", slotId)
+	if !timeFrom.After(now) {
+		return "", time.Time{}, storage.ErrPastSlot
+	}
+	var allowed bool
+	err = tx.QueryRow(ctx, `SELECT NOT r.restricted OR EXISTS (
+		SELECT 1 FROM room_access a WHERE a.room_id = r.id AND a.user_id = $2::uuid
+	) FROM rooms r JOIN slots s ON s.room_id = r.id WHERE s.id = $1`, slotId, userId).Scan(&allowed)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if !allowed {
+		return "", time.Time{}, storage.ErrForbidden
+	}
+	_, err = tx.Exec(ctx, `UPDATE bookings SET status = 'expired'
+		WHERE slot_id = $1 AND status = 'pending_payment' AND payment_expires_at <= NOW()`, slotId)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 
 	var activeBookingExists bool
 	err = tx.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM bookings WHERE slot_id = $1 AND status = 'active')`,
+		`SELECT EXISTS(SELECT 1 FROM bookings WHERE slot_id = $1 AND status IN ('active', 'pending_payment'))`,
 		slotId,
 	).Scan(&activeBookingExists)
 	if err != nil {
@@ -499,10 +535,11 @@ func (s *Storage) CreateBooking(
 	}
 
 	err = tx.QueryRow(ctx,
-		`INSERT INTO bookings (slot_id, user_id, status)
-         VALUES ($1, $2, 'active')
+		`INSERT INTO bookings (slot_id, user_id, status, payment_expires_at, price_kopecks)
+		 SELECT $1, $2, 'pending_payment', NOW() + INTERVAL '15 minutes', r.price_kopecks
+		 FROM slots s JOIN rooms r ON r.id = s.room_id WHERE s.id = $1 AND r.coworking_id = $3
          RETURNING id, created_at`,
-		slotId, userId,
+		slotId, userId, coworkingID(ctx),
 	).Scan(&id, &createdAt)
 	if err != nil {
 		_, line, fname := tracer.Trace()
@@ -525,7 +562,7 @@ func (s *Storage) BookingsList(
 	offset := (page - 1) * pageSize
 
 	err = s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM bookings`,
+		`SELECT COUNT(*) FROM bookings b JOIN slots s ON s.id = b.slot_id JOIN rooms r ON r.id = s.room_id WHERE r.coworking_id = $1`, coworkingID(ctx),
 	).Scan(&total)
 	if err != nil {
 		_, line, fname := tracer.Trace()
@@ -533,11 +570,11 @@ func (s *Storage) BookingsList(
 	}
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, slot_id, user_id, status, created_at
-		 FROM bookings
-		 ORDER BY created_at DESC
+		`SELECT b.id, b.slot_id, b.user_id, b.status, b.created_at, s.room_id, s.time_from, s.time_to, b.payment_expires_at, b.price_kopecks
+		 FROM bookings b JOIN slots s ON s.id = b.slot_id JOIN rooms r ON r.id = s.room_id
+		 WHERE r.coworking_id = $3 ORDER BY b.created_at DESC
 		 LIMIT $1 OFFSET $2`,
-		pageSize, offset,
+		pageSize, offset, coworkingID(ctx),
 	)
 	if err != nil {
 		_, line, fname := tracer.Trace()
@@ -550,19 +587,31 @@ func (s *Storage) BookingsList(
 	for rows.Next() {
 		var b model.Booking
 
-		var createdAt time.Time
+		var createdAt, startsAt, endsAt time.Time
+		var expires *time.Time
 		err = rows.Scan(
 			&b.ID,
 			&b.SlotID,
 			&b.UserID,
 			&b.Status,
 			&createdAt,
+			&b.RoomID,
+			&startsAt,
+			&endsAt,
+			&expires,
+			&b.PriceKopecks,
 		)
 		if err != nil {
 			_, line, fname := tracer.Trace()
 			return nil, 0, fmt.Errorf("%s: %d: %w", fname, line, err)
 		}
-		b.CreatedAt = createdAt.UTC().String()
+		b.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		b.StartsAt = startsAt.UTC().Format(time.RFC3339)
+		b.EndsAt = endsAt.UTC().Format(time.RFC3339)
+		if expires != nil {
+			value := expires.UTC().Format(time.RFC3339)
+			b.PaymentExpiresAt = &value
+		}
 
 		bookings = append(bookings, &b)
 	}
@@ -583,13 +632,14 @@ func (s *Storage) MyBookings(
 	now := time.Now().UTC()
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT b.id, b.slot_id, b.user_id, b.status, b.created_at
+		`SELECT b.id, b.slot_id, b.user_id, b.status, b.created_at, s.room_id, s.time_from, s.time_to, b.payment_expires_at, b.price_kopecks
 		 FROM bookings b
-		 JOIN slots s ON s.id = b.slot_id
+		 JOIN slots s ON s.id = b.slot_id JOIN rooms r ON r.id = s.room_id
 		 WHERE b.user_id = $1
 		   AND s.time_from >= $2
+		   AND r.coworking_id = $3
 		 ORDER BY s.time_from ASC`,
-		userID, now,
+		userID, now, coworkingID(ctx),
 	)
 	if err != nil {
 		_, line, fname := tracer.Trace()
@@ -601,7 +651,8 @@ func (s *Storage) MyBookings(
 
 	for rows.Next() {
 		var b model.Booking
-		var createdAt time.Time
+		var createdAt, startsAt, endsAt time.Time
+		var expires *time.Time
 
 		err = rows.Scan(
 			&b.ID,
@@ -609,12 +660,23 @@ func (s *Storage) MyBookings(
 			&b.UserID,
 			&b.Status,
 			&createdAt,
+			&b.RoomID,
+			&startsAt,
+			&endsAt,
+			&expires,
+			&b.PriceKopecks,
 		)
 		if err != nil {
 			_, line, fname := tracer.Trace()
 			return nil, fmt.Errorf("%s: %d: %w: userID: %s", fname, line, err, userID)
 		}
-		b.CreatedAt = createdAt.UTC().String()
+		b.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		b.StartsAt = startsAt.UTC().Format(time.RFC3339)
+		b.EndsAt = endsAt.UTC().Format(time.RFC3339)
+		if expires != nil {
+			value := expires.UTC().Format(time.RFC3339)
+			b.PaymentExpiresAt = &value
+		}
 
 		bookings = append(bookings, &b)
 	}
@@ -638,26 +700,26 @@ func (s *Storage) Cancel(
 		_, line, fname := tracer.Trace()
 		return nil, fmt.Errorf("%s: %d: %w: bookingID: %s", fname, line, err, bookingID)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
-		}
-	}()
+	defer tx.Rollback(ctx)
 
 	var booking model.Booking
-	var createdAt time.Time
+	var createdAt, startsAt, endsAt time.Time
 
 	err = tx.QueryRow(ctx,
-		`SELECT id, slot_id, user_id, status, created_at
-		 FROM bookings
-		 WHERE id = $1`,
-		bookingID,
+		`SELECT b.id, b.slot_id, b.user_id, b.status, b.created_at, s.room_id, s.time_from, s.time_to, b.price_kopecks
+		 FROM bookings b JOIN slots s ON s.id = b.slot_id JOIN rooms r ON r.id = s.room_id
+		 WHERE b.id = $1 AND r.coworking_id = $2 FOR UPDATE OF b`,
+		bookingID, coworkingID(ctx),
 	).Scan(
 		&booking.ID,
 		&booking.SlotID,
 		&booking.UserID,
 		&booking.Status,
 		&createdAt,
+		&booking.RoomID,
+		&startsAt,
+		&endsAt,
+		&booking.PriceKopecks,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -667,13 +729,18 @@ func (s *Storage) Cancel(
 		return nil, fmt.Errorf("%s: %d: %w: bookingID: %s", fname, line, err, bookingID)
 	}
 
-	booking.CreatedAt = createdAt.UTC().String()
+	booking.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+	booking.StartsAt = startsAt.UTC().Format(time.RFC3339)
+	booking.EndsAt = endsAt.UTC().Format(time.RFC3339)
 
 	if booking.UserID != userID {
 		return nil, storage.ErrUserNotOwnBooking
 	}
 
 	if booking.Status == "cancelled" {
+		return &booking, nil
+	}
+	if booking.Status == "expired" {
 		return &booking, nil
 	}
 
@@ -692,6 +759,9 @@ func (s *Storage) Cancel(
 	if err != nil {
 		_, line, fname := tracer.Trace()
 		return nil, fmt.Errorf("%s: %d: %w: bookingID: %s", fname, line, err, bookingID)
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM booking_qr WHERE booking_id = $1`, bookingID); err != nil {
+		return nil, err
 	}
 
 	if err = tx.Commit(ctx); err != nil {

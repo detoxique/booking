@@ -74,6 +74,12 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 			} else if errors.Is(err, service.ErrBusySlot) {
 				api.ErrorJSON(w, api.CodeSlotAlreadyBooked, "slot already booked", http.StatusConflict)
 				return
+			} else if errors.Is(err, service.ErrForbidden) {
+				api.ErrorJSON(w, api.CodeForbidden, "room access denied", http.StatusForbidden)
+				return
+			} else if errors.Is(err, service.ErrPastSlot) {
+				api.ErrorJSON(w, api.CodeInvalidRequest, "slot is in the past", http.StatusBadRequest)
+				return
 			}
 			api.ErrorJSON(w, api.CodeInternal, "internal error", http.StatusInternalServerError)
 			return
@@ -81,13 +87,15 @@ func New(log *slog.Logger, bookingService BookingService) http.HandlerFunc {
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
+		expiresAt := createdAt.Add(15 * time.Minute).UTC().Format(time.RFC3339)
 		json.NewEncoder(w).Encode(Response{
 			Booking: model.Booking{
-				ID:        id,
-				SlotID:    request.SlotID,
-				UserID:    claims.UID,
-				CreatedAt: createdAt.String(),
-				Status:    "active",
+				ID:               id,
+				SlotID:           request.SlotID,
+				UserID:           claims.UID,
+				CreatedAt:        createdAt.UTC().Format(time.RFC3339),
+				Status:           "pending_payment",
+				PaymentExpiresAt: &expiresAt,
 			},
 		})
 	}

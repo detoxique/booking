@@ -45,5 +45,18 @@ services:
     networks:
       - backend
 
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      VITE_PROXY_TARGET: http://booking:8080
+    depends_on:
+      - booking
+    ports:
+      - "5173:5173"
+    networks:
+      - backend
+
 networks:
   backend:

@@ -192,7 +192,11 @@ components:
           format: uuid
         status:
           type: string
-          enum: [active, cancelled]
+          enum: [pending_payment, active, cancelled, expired]
+        paymentExpiresAt:
+          type: string
+          format: date-time
+          description: Конец удержания слота для оплаты (UTC)
         conferenceLink:
           type: string
           format: uri
@@ -230,6 +234,7 @@ paths:
         Реализация этого эндпоинта является **дополнительным заданием**.
         Для авторизации в рамках обязательной части используйте `/dummyLogin`.
         Доступен без авторизации.
+        Публичная регистрация создаёт только роль user.
       requestBody:
         required: true
         content:
@@ -245,7 +250,7 @@ paths:
                   type: string
                 role:
                   type: string
-                  enum: [admin, user]
+                  enum: [user]
       responses:
         '201':
           description: Пользователь создан
@@ -563,7 +568,7 @@ paths:
   /bookings/create:
     post:
       tags: [Bookings]
-      summary: Создать бронь на слот (только user). Опционально — запросить ссылку на конференцию.
+      summary: Удержать слот для оплаты (только user)
       description: >
         Доступно только роли user. Администратор не может создавать брони (403).
         `userId` берётся из JWT-токена, а не из тела запроса.
@@ -585,7 +590,7 @@ paths:
                   default: false
       responses:
         '201':
-          description: Бронь создана
+          description: Создана бронь со статусом pending_payment; оплатить в течение 15 минут
           content:
             application/json:
               schema:
@@ -773,3 +778,178 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/InternalErrorResponse' }
+
+  /bookings/{bookingId}/pay:
+    post:
+      tags: [Payments]
+      summary: Моковая оплата своей брони
+      description: Успех активирует бронь; отказ отменяет её и освобождает слот. Цена 100000 копеек. Повтор с тем же ключом возвращает тот же результат.
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              properties:
+                outcome: { type: string, enum: [success, fail] }
+      responses:
+        '200':
+          description: Результат моковой оплаты
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  payment:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      bookingId: { type: string, format: uuid }
+                      status: { type: string, enum: [succeeded, failed] }
+                      amountKopecks: { type: integer, example: 100000 }
+        '400': { description: Неверный запрос }
+        '403': { description: Чужая бронь }
+        '404': { description: Бронь не найдена }
+        '409': { description: Срок оплаты истёк или конфликт ключа }
+
+  /bookings/{bookingId}/qr:
+    post:
+      tags: [Access]
+      summary: Выпустить QR-данные для своей оплаченной брони
+      description: Возвращает одноразово раскрываемую строку для кодирования клиентом в QR; повторный выпуск отзывает прежний код.
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BookingIdPath'
+      responses:
+        '200':
+          description: Строка для QR-кода
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  qrPayload: { type: string }
+        '403': { description: Нет прав на комнату }
+        '404': { description: Бронь не найдена }
+        '409': { description: Бронь не оплачена }
+
+  /access/verify:
+    post:
+      tags: [Access]
+      summary: Проверить QR-код на входе (только admin)
+      description: Код действует от 10 минут до начала слота до его окончания. Отмена брони или отзыв прав блокируют проход.
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [qrPayload]
+              properties:
+                qrPayload: { type: string }
+      responses:
+        '200':
+          description: Проход разрешён
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  allowed: { type: boolean, enum: [true] }
+                  bookingId: { type: string, format: uuid }
+                  roomId: { type: string, format: uuid }
+        '403': { description: Проход запрещён или вне временного окна }
+        '404': { description: Код не найден }
+
+  /rooms/{roomId}/access-policy:
+    put:
+      tags: [Access]
+      summary: Сделать комнату общей или закрытой (только admin)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: roomId
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [restricted]
+              properties:
+                restricted: { type: boolean }
+      responses:
+        '200': { description: Политика сохранена }
+        '403': { description: Только admin }
+        '404': { description: Комната не найдена }
+
+  /rooms/{roomId}/access:
+    get:
+      tags: [Access]
+      summary: Получить политику и список допущенных пользователей (только admin)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: roomId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Текущие права доступа
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  roomId: { type: string, format: uuid }
+                  restricted: { type: boolean }
+                  userIds:
+                    type: array
+                    items: { type: string, format: uuid }
+        '403': { description: Только admin }
+        '404': { description: Комната не найдена }
+
+  /rooms/{roomId}/access/{userId}:
+    put:
+      tags: [Access]
+      summary: Выдать пользователю доступ к закрытой комнате (только admin)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: roomId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: userId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Доступ выдан }
+        '403': { description: Только admin }
+    delete:
+      tags: [Access]
+      summary: Отозвать доступ (только admin)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: roomId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: userId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Доступ отозван }
+        '403': { description: Только admin }

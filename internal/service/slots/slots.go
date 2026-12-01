@@ -48,7 +48,7 @@ func (s *SlotService) GenerateSlots(ctx context.Context, daysAhead int) error {
 		return err
 	}
 
-	now := time.Now()
+	now := time.Now().UTC()
 	var allSlots []*model.Slot
 
 	for _, room := range rooms {
@@ -65,11 +65,11 @@ func (s *SlotService) GenerateSlots(ctx context.Context, daysAhead int) error {
 				days = []int{schedule.DayOfWeek}
 			}
 
-			startTime, err := time.Parse("15:04:05.000000", schedule.StartTime)
+			startTime, err := parseClock(schedule.StartTime)
 			if err != nil {
 				return err
 			}
-			endTime, err := time.Parse("15:04:05.000000", schedule.EndTime)
+			endTime, err := parseClock(schedule.EndTime)
 			if err != nil {
 				return err
 			}
@@ -77,6 +77,9 @@ func (s *SlotService) GenerateSlots(ctx context.Context, daysAhead int) error {
 			for i := 0; i <= daysAhead; i++ {
 				date := now.AddDate(0, 0, i)
 				weekday := int(date.Weekday())
+				if weekday == 0 {
+					weekday = 7
+				}
 
 				if !contains(days, weekday) {
 					continue
@@ -87,7 +90,7 @@ func (s *SlotService) GenerateSlots(ctx context.Context, daysAhead int) error {
 				slotEnd := time.Date(date.Year(), date.Month(), date.Day(),
 					endTime.Hour(), endTime.Minute(), endTime.Second(), 0, time.UTC)
 
-				for slotStart.Before(slotEnd) && slotStart.Add(30*time.Minute).Before(slotEnd) {
+				for !slotStart.Add(30 * time.Minute).After(slotEnd) {
 					nextSlot := slotStart.Add(30 * time.Minute)
 
 					allSlots = append(allSlots, &model.Slot{
@@ -117,6 +120,15 @@ func contains(arr []int, val int) bool {
 		}
 	}
 	return false
+}
+
+func parseClock(value string) (time.Time, error) {
+	for _, layout := range []string{"15:04:05.000000", "15:04:05", "15:04"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed, nil
+		}
+	}
+	return time.Parse("15:04:05", value)
 }
 
 func (s *SlotService) SlotsData(

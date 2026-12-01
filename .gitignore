@@ -28,3 +28,6 @@ vendor/
 
 # Local config
 config/local.yaml
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
